@@ -252,6 +252,7 @@ window.addEventListener("resize",function(){
 
 /* ===== ゲーム変数 ===== */
 var gLoop=null,keys={},state={},effects=[],parts=[],lastT=0,acc=0;
+var fireballs=[]; // 骨クッパの火の玉リスト
 
 /* ===== 画面遷移 ===== */
 function showTitle(){
@@ -363,7 +364,7 @@ function startGame(){
   document.getElementById("controls-hint").textContent=hint;
 
   state=initState();
-  effects=[];parts=[];
+  effects=[];parts=[];fireballs=[];
   if(gLoop)cancelAnimationFrame(gLoop);
   lastT=0;acc=0;
   state.ballActive=false;
@@ -377,15 +378,16 @@ function initState(){
   // A=下側コート(y > NY)  B=上側コート(y < NY)
   // ダブルスの位置
   return {
-    ball:{x:CW/2,y:NY+Math.floor(CH*0.15),vx:1.5*(Math.random()>.5?1:-1),vy:-2.2,speed:2.5,trail:[]},
+    ball:{x:CW/2,y:NY+Math.floor(CH*0.15),vx:1.2*(Math.random()>.5?1:-1),vy:-1.76,speed:2.0,trail:[],marioBlast:false,marioTeam:-1},
     players:[
-      {x:CW/2-Math.floor(CW*0.07),y:CB-Math.floor(CH*0.12),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:0,charaIdx:selections[0],human:isHuman[0]},
-      {x:CW/2+Math.floor(CW*0.07),y:NY+Math.floor(CH*0.10),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:0,charaIdx:selections[1],human:isHuman[1]},
-      {x:CW/2-Math.floor(CW*0.07),y:CT+Math.floor(CH*0.12),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:1,charaIdx:selections[2],human:isHuman[2]},
-      {x:CW/2+Math.floor(CW*0.07),y:NY-Math.floor(CH*0.10),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:1,charaIdx:selections[3],human:isHuman[3]}
+      {x:CW/2-Math.floor(CW*0.07),y:CB-Math.floor(CH*0.12),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:0,charaIdx:selections[0],human:isHuman[0],stunTimer:0},
+      {x:CW/2+Math.floor(CW*0.07),y:NY+Math.floor(CH*0.10),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:0,charaIdx:selections[1],human:isHuman[1],stunTimer:0},
+      {x:CW/2-Math.floor(CW*0.07),y:CT+Math.floor(CH*0.12),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:1,charaIdx:selections[2],human:isHuman[2],stunTimer:0},
+      {x:CW/2+Math.floor(CW*0.07),y:NY-Math.floor(CH*0.10),hp:MAX_HP,fever:0,feverReady:false,swing:0,swingDir:1,team:1,charaIdx:selections[3],human:isHuman[3],stunTimer:0}
     ],
     scores:[0,0],games:[0,0],
-    lastHit:-1,ballActive:true,rallyCount:0,feverEffect:null,touchTarget:null
+    lastHit:-1,ballActive:true,rallyCount:0,feverEffect:null,touchTarget:null,
+    rosettaCurve:0  // ロゼッタの球曲がりカウンター（0=曲がりなし）
   };
 }
 
@@ -425,22 +427,70 @@ function tryFever(i){
 
 /* ===== AI ===== */
 function aiMove(i){
-  var p=state.players[i],ball=state.ball,spd=2.6;
-  var myTeam=p.team; // 0=下, 1=上
-  var ballComingToMe=(myTeam===0&&ball.vy>0)||(myTeam===1&&ball.vy<0);
+  var p=state.players[i],ball=state.ball,spd=2.08;
+  var myTeam=p.team;
 
-  if(ballComingToMe){
-    var tx=ball.x+(ball.vx*Math.abs(ball.y-p.y)/Math.abs(ball.vy+0.01));
-    tx=Math.max(CL,Math.min(CR,tx));
-    var dx=tx-p.x,dy=ball.y-p.y,d=Math.sqrt(dx*dx+dy*dy);
-    if(d>3){p.x+=(dx/d)*spd;p.y+=(dy/d)*spd*0.4;}
-  } else {
-    // 自陣の定位置に戻る
-    var hx=(i%2===0)?CW/2-40:CW/2+40;
-    var hy=(myTeam===0)?(i===1?NY+50:CB-45):(i===3?NY-50:CT+45);
-    var dx2=hx-p.x,dy2=hy-p.y,d2=Math.sqrt(dx2*dx2+dy2*dy2);
-    if(d2>5){p.x+=(dx2/d2)*spd*0.7;p.y+=(dy2/d2)*spd*0.7;}
+  // このCPUが「人間プレイヤーの相方（味方サポート）」かどうか判定
+  var isSupport=false;
+  var partnerHuman=null;
+  for(var k=0;k<4;k++){
+    if(state.players[k].human&&state.players[k].team===myTeam){
+      isSupport=true;
+      partnerHuman=state.players[k];
+      break;
+    }
   }
+
+  if(isSupport&&partnerHuman){
+    // ===サポートCPU：プレイヤーがいない側をカバー===
+    var ballComingToTeam=(myTeam===0&&ball.vy>0)||(myTeam===1&&ball.vy<0);
+
+    if(ballComingToTeam){
+      // ボールが来ているとき：プレイヤーのいないX側をカバー
+      // プレイヤーが左にいれば自分は右へ、右にいれば左へ
+      var coverX;
+      if(partnerHuman.x<CW/2){
+        // プレイヤーが左にいる→自分は右半分をカバー
+        coverX=Math.max(CW/2, Math.min(CR-PR, ball.x));
+      } else {
+        // プレイヤーが右にいる→自分は左半分をカバー
+        coverX=Math.min(CW/2, Math.max(CL+PR, ball.x));
+      }
+      // ボールが来るY位置に合わせる
+      var ty=ball.y;
+      var tdx=coverX-p.x, tdy=ty-p.y, td=Math.sqrt(tdx*tdx+tdy*tdy);
+      if(td>5){p.x+=(tdx/td)*spd;p.y+=(tdy/td)*spd*0.5;}
+    } else {
+      // ボールが来ていないとき：後方の守備ポジションに戻る（プレイヤーと反対側）
+      var defX;
+      if(partnerHuman.x<CW/2){
+        defX=CW*0.65; // プレイヤーが左→自分は右寄り
+      } else {
+        defX=CW*0.35; // プレイヤーが右→自分は左寄り
+      }
+      var defY=(myTeam===0)?CB-Math.floor(CH*0.12):CT+Math.floor(CH*0.12);
+      var ddx=defX-p.x,ddy=defY-p.y,dd=Math.sqrt(ddx*ddx+ddy*ddy);
+      if(dd>8){p.x+=(ddx/dd)*spd*0.7;p.y+=(ddy/dd)*spd*0.7;}
+    }
+
+  } else {
+    // ===通常の敵CPU：積極的にボールを追う===
+    var ballComingToMe=(myTeam===0&&ball.vy>0)||(myTeam===1&&ball.vy<0);
+    if(ballComingToMe){
+      var tx=ball.x+(ball.vx*Math.abs(ball.y-p.y)/Math.abs(ball.vy+0.01));
+      tx=Math.max(CL,Math.min(CR,tx));
+      var dx=tx-p.x,dy=ball.y-p.y,d=Math.sqrt(dx*dx+dy*dy);
+      if(d>3){p.x+=(dx/d)*spd;p.y+=(dy/d)*spd*0.4;}
+    } else {
+      // 自陣の定位置に戻る
+      var hx=(i%2===0)?CW/2-Math.floor(CW*0.07):CW/2+Math.floor(CW*0.07);
+      var hy=(myTeam===0)?(CB-Math.floor(CH*0.12)):(CT+Math.floor(CH*0.12));
+      if(i===1||i===3) hy=(myTeam===0)?(NY+Math.floor(CH*0.10)):(NY-Math.floor(CH*0.10));
+      var dx2=hx-p.x,dy2=hy-p.y,d2=Math.sqrt(dx2*dx2+dy2*dy2);
+      if(d2>5){p.x+=(dx2/d2)*spd*0.7;p.y+=(dy2/d2)*spd*0.7;}
+    }
+  }
+
   if(p.feverReady&&state.ballActive&&Math.random()<0.015)launchFever(i);
   // 移動制限
   if(myTeam===0){p.y=Math.max(NY+PR+2,Math.min(CB-PR,p.y));}
@@ -460,7 +510,7 @@ function launchFever(i){
   var type=FEVER_TYPES[Math.floor(Math.random()*FEVER_TYPES.length)];
   state.feverEffect={owner:i,team:p.team,type:type};
   var dir=p.team===0?-1:1;
-  state.ball.vy=5*dir;state.ball.vx=(Math.random()-.5)*4.5;state.ball.speed=5.5;
+  state.ball.vy=4.0*dir;state.ball.vx=(Math.random()-.5)*3.6;state.ball.speed=4.4;
   effects.push({type:type.effect,color:type.color,alpha:.6,ttl:180});
   showAnnounce(type.name);flashScreen(type.color);
   spawnParts(state.ball.x,state.ball.y,type.color,18);
@@ -500,8 +550,8 @@ function updateBall(){
 function checkHits(){
   for(var i=0;i<4;i++){
     var p=state.players[i],ball=state.ball;
+    if(p.stunTimer>0)continue; // スタン中は打てない
     var dx=ball.x-p.x,dy=ball.y-p.y,dist=Math.sqrt(dx*dx+dy*dy);
-    // 人間プレイヤーは当たり判定を1.2倍に拡大
     var hitRadius=p.human?(PR+BR+5)*1.2:(PR+BR+5);
     if(dist<hitRadius){
       if(state.lastHit===i)continue;
@@ -509,26 +559,75 @@ function checkHits(){
       if(!comingToMe)continue;
       state.lastHit=i;state.rallyCount++;
       p.swing=1.0;p.swingDir=(ball.x<p.x)?-1:1;
-      // フィーバーゲージ：チーム共有
-      var teamFeverPlayer=state.players[i];
-      teamFeverPlayer.fever=Math.min(FM,teamFeverPlayer.fever+12);
-      if(teamFeverPlayer.fever>=FM)teamFeverPlayer.feverReady=true;
+      state.players[i].fever=Math.min(FM,state.players[i].fever+12);
+      if(state.players[i].fever>=FM)state.players[i].feverReady=true;
       updateFeverBars();
       var dir=p.team===0?-1:1;
       ball.vy=Math.abs(ball.speed)*dir;
-      ball.vx+=(dx/dist)*1.2;
-      ball.vx=Math.max(-4,Math.min(4,ball.vx));
-      ball.speed=Math.min(5,ball.speed+0.15);
+      ball.vx+=(dx/dist)*0.96;
+      ball.vx=Math.max(-3.2,Math.min(3.2,ball.vx));
+      ball.speed=Math.min(4.0,ball.speed+0.12);
+      state.rosettaCurve=0; // 前の曲がりをリセット
+
+      var charaId=CHARAS[p.charaIdx].id;
+
+      // ===マリオ：打った球に「マリオ印」を付ける。受けた相手1人を後ろに吹き飛ばす===
+      if(charaId==="mario"){
+        state.ball.marioBlast=true; // マリオが打った球フラグ
+        state.ball.marioTeam=p.team;
+      } else {
+        // マリオ以外が打ったらフラグをクリア
+        // ただし相手チームが受けた時に発動するので、ここではクリアしない
+      }
+
+      // 今打ったのが「マリオ印の球を受けた」相手かチェック
+      if(state.ball.marioBlast && state.ball.marioTeam !== p.team){
+        // この p が吹き飛ぶ相手（受けた1人）
+        var blowDir = p.team===0 ? 1 : -1; // 自分の後ろ方向
+        var blowDist = 35;
+        p.y += blowDir * blowDist;
+        if(p.team===0){p.y=Math.max(NY+PR+2,Math.min(CB-PR,p.y));}
+        else{p.y=Math.max(CT+PR,Math.min(NY-PR-2,p.y));}
+        spawnParts(p.x,p.y,"#ff9800",12);
+        showAnnounce("💨 マリオ：吹き飛ばし！");
+        state.ball.marioBlast=false; // フラグをクリア
+      }
+
+      // ===ロゼッタ：球を減速＋内側に曲がる===
+      if(charaId==="rosetta"){
+        ball.speed*=0.8;
+        ball.vy=Math.abs(ball.speed)*dir;
+        ball.vx*=0.8;
+        state.rosettaCurve=120; // 約2秒間曲がり続ける
+        showAnnounce("🌟 ロゼッタ：マジックボール！");
+        spawnParts(ball.x,ball.y,"#80cbc4",10);
+      }
+
+      // ===骨クッパ：火の玉を発射===
+      if(charaId==="bowser"){
+        var fbSpeed=ball.speed*0.5;
+        var fbVy=fbSpeed*dir;
+        var fbVx=(ball.vx>0?1:-1)*fbSpeed*0.3;
+        fireballs.push({
+          x:p.x, y:p.y,
+          vx:fbVx, vy:fbVy,
+          life:180, // 約3秒
+          r:8,
+          team:p.team
+        });
+        showAnnounce("🔥 骨クッパ：火の玉！");
+      }
+
       spawnParts(ball.x,ball.y,p.team===0?"#ff5252":"#42a5f5",7);
+
       // カウンター判定
       if(state.feverEffect&&state.feverEffect.team!==p.team){
         showAnnounce("💥 カウンター！");flashScreen("#ffffff");
         spawnParts(ball.x,ball.y,"#ffffff",12);
-        ball.speed=Math.min(6,ball.speed+1);
+        ball.speed=Math.min(4.8,ball.speed+0.8);
         state.players[state.feverEffect.owner].hp=Math.max(0,state.players[state.feverEffect.owner].hp-20);
         updateHPBars();state.feverEffect=null;effects=[];
       } else if(state.feverEffect&&state.feverEffect.team===p.team){
-        // 味方がさらに打つ→相手チームにダメージ
         state.players.forEach(function(ep){
           if(ep.team!==p.team) ep.hp=Math.max(0,ep.hp-10);
         });
@@ -537,6 +636,49 @@ function checkHits(){
       break;
     }
   }
+}
+
+// 火の玉の更新と当たり判定
+function updateFireballs(){
+  fireballs.forEach(function(fb){
+    fb.x+=fb.vx; fb.y+=fb.vy;
+    fb.life--;
+    // 壁で跳ね返り
+    if(fb.x<CL+fb.r){fb.x=CL+fb.r;fb.vx=Math.abs(fb.vx);}
+    if(fb.x>CR-fb.r){fb.x=CR-fb.r;fb.vx=-Math.abs(fb.vx);}
+    // 相手チームのプレイヤーに当たったらスタン
+    state.players.forEach(function(p){
+      if(p.team===fb.team)return; // 味方には当たらない
+      if(p.stunTimer>0)return;
+      var dx=fb.x-p.x,dy=fb.y-p.y;
+      if(Math.sqrt(dx*dx+dy*dy)<PR+fb.r){
+        p.stunTimer=60; // 1秒（60フレーム）スタン
+        fb.life=0;
+        spawnParts(p.x,p.y,"#ff6d00",15);
+        flashScreen("#ff6d00");
+      }
+    });
+  });
+  fireballs=fireballs.filter(function(fb){return fb.life>0;});
+}
+
+// 火の玉の描画
+function drawFireballs(){
+  fireballs.forEach(function(fb){
+    var t=fb.life/180;
+    // 外側の炎
+    var g=ctx.createRadialGradient(fb.x,fb.y,0,fb.x,fb.y,fb.r*1.5);
+    g.addColorStop(0,"rgba(255,255,100,0.9)");
+    g.addColorStop(0.4,"rgba(255,120,0,0.8)");
+    g.addColorStop(1,"rgba(255,50,0,0)");
+    ctx.save();ctx.globalAlpha=Math.min(1,t*2);
+    ctx.beginPath();ctx.arc(fb.x,fb.y,fb.r*1.5,0,Math.PI*2);
+    ctx.fillStyle=g;ctx.fill();
+    // 中心の白熱
+    ctx.beginPath();ctx.arc(fb.x,fb.y,fb.r*0.5,0,Math.PI*2);
+    ctx.fillStyle="rgba(255,255,255,0.9)";ctx.fill();
+    ctx.restore();
+  });
 }
 
 function pointScored(winTeam){
@@ -566,20 +708,22 @@ function pointScored(winTeam){
 
 function resetPositions(serveTeam){
   state.lastHit=-1;state.rallyCount=0;
-  var ball=state.ball;ball.trail=[];ball.speed=2.5;
+  var ball=state.ball;ball.trail=[];ball.speed=2.0;
   var sx=Math.floor(CW*0.15);
   if(serveTeam===0){
     ball.x=CW/2+(Math.random()-.5)*sx;ball.y=NY+Math.floor(CH*0.18);ball.vy=-ball.speed;
   } else {
     ball.x=CW/2+(Math.random()-.5)*sx;ball.y=NY-Math.floor(CH*0.18);ball.vy=ball.speed;
   }
-  ball.vx=(Math.random()-.5)*1.5;
-  // 初期位置に戻す（コートサイズ比率）
+  ball.vx=(Math.random()-.5)*1.2;
+  fireballs=[];
+  state.rosettaCurve=0;
+  state.ball.marioBlast=false;state.ball.marioTeam=-1;
   var ox=Math.floor(CW*0.07);
-  state.players[0].x=CW/2-ox;state.players[0].y=CB-Math.floor(CH*0.12);state.players[0].swing=0;
-  state.players[1].x=CW/2+ox;state.players[1].y=NY+Math.floor(CH*0.10);state.players[1].swing=0;
-  state.players[2].x=CW/2-ox;state.players[2].y=CT+Math.floor(CH*0.12);state.players[2].swing=0;
-  state.players[3].x=CW/2+ox;state.players[3].y=NY-Math.floor(CH*0.10);state.players[3].swing=0;
+  state.players[0].x=CW/2-ox;state.players[0].y=CB-Math.floor(CH*0.12);state.players[0].swing=0;state.players[0].stunTimer=0;
+  state.players[1].x=CW/2+ox;state.players[1].y=NY+Math.floor(CH*0.10);state.players[1].swing=0;state.players[1].stunTimer=0;
+  state.players[2].x=CW/2-ox;state.players[2].y=CT+Math.floor(CH*0.12);state.players[2].swing=0;state.players[2].stunTimer=0;
+  state.players[3].x=CW/2+ox;state.players[3].y=NY-Math.floor(CH*0.10);state.players[3].swing=0;state.players[3].stunTimer=0;
 }
 
 function startServeCountdown(serveTeam){
@@ -993,14 +1137,22 @@ function drawFeverLabel(p){
 /* ===== メインループ ===== */
 function gameStep(){
   if(!state.ballActive)return;
-  var spd=4;
+  var baseSpd=3.2;
+
+  // スタンタイマー更新
+  state.players.forEach(function(p){
+    if(p.stunTimer>0)p.stunTimer--;
+  });
+
   // 人間プレイヤー操作（最大2人）
   var humanCount=0;
   for(var i=0;i<4;i++){
     if(!state.players[i].human)continue;
     var p=state.players[i];
+    if(p.stunTimer>0){humanCount++;continue;} // スタン中は動けない
+    // ルイージは1.2倍速
+    var spd=baseSpd*(CHARAS[p.charaIdx].id==="luigi"?1.2:1.0);
     if(humanCount===0){
-      // P1: WASD or タッチ
       if(keys["a"]||keys["A"])p.x-=spd;
       if(keys["d"]||keys["D"])p.x+=spd;
       if(keys["w"]||keys["W"])p.y-=spd;
@@ -1010,23 +1162,35 @@ function gameStep(){
         if(td>4){p.x+=(tdx/td)*spd;p.y+=(tdy/td)*spd;}
       }
     } else {
-      // P2: 矢印キー
       if(keys["ArrowLeft"])p.x-=spd;
       if(keys["ArrowRight"])p.x+=spd;
       if(keys["ArrowUp"])p.y-=spd;
       if(keys["ArrowDown"])p.y+=spd;
     }
-    // 移動範囲制限（自チームのコート内）
     if(p.team===0){p.y=Math.max(NY+PR+2,Math.min(CB-PR,p.y));}
     else{p.y=Math.max(CT+PR,Math.min(NY-PR-2,p.y));}
     p.x=Math.max(CL+PR,Math.min(CR-PR,p.x));
     humanCount++;
   }
-  // AI操作
-  for(var j=0;j<4;j++){if(!state.players[j].human)aiMove(j);}
+
+  // AI操作（スタン中はスキップ）
+  for(var j=0;j<4;j++){
+    if(!state.players[j].human&&state.players[j].stunTimer===0)aiMove(j);
+  }
+
+  // ロゼッタのボール曲がり
+  if(state.rosettaCurve>0){
+    var ball=state.ball;
+    // ボールをコート中央方向（x=CW/2）に少しずつ引き寄せる
+    var centerPull=(CW/2-ball.x)*0.008;
+    ball.vx+=centerPull;
+    ball.vx=Math.max(-4,Math.min(4,ball.vx));
+    state.rosettaCurve--;
+  }
 
   updateBall();
   checkHits();
+  updateFireballs();
 
   state.players.forEach(function(p){if(p.swing>0)p.swing=Math.max(0,p.swing-.05);});
   effects.forEach(function(fx){fx.ttl--;});
@@ -1044,8 +1208,22 @@ function gameUpdate(timestamp){
   var steps=0;
   while(acc>=FIXED_DT&&steps<3){gameStep();acc-=FIXED_DT;steps++;}
   ctx.fillStyle="#2d6a4f";ctx.fillRect(0,0,CW,CH);
-  drawCourt();drawParticles();drawBall();
+  drawCourt();drawParticles();drawFireballs();drawBall();
   state.players.forEach(function(p){drawPlayer(p);});
+  // スタンエフェクト（燃えるオーラ）
+  state.players.forEach(function(p){
+    if(p.stunTimer>0){
+      ctx.save();
+      ctx.globalAlpha=0.5+0.3*Math.sin(Date.now()/80);
+      var g=ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,PR*1.8);
+      g.addColorStop(0,"rgba(255,200,0,0.8)");
+      g.addColorStop(0.5,"rgba(255,80,0,0.6)");
+      g.addColorStop(1,"rgba(255,50,0,0)");
+      ctx.beginPath();ctx.arc(p.x,p.y,PR*1.8,0,Math.PI*2);
+      ctx.fillStyle=g;ctx.fill();
+      ctx.restore();
+    }
+  });
   state.players.forEach(function(p){drawFeverLabel(p);});
   gLoop=requestAnimationFrame(gameUpdate);
 }
